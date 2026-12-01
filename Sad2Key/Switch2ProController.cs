@@ -12,14 +12,13 @@ namespace Sad2Key
     //   （ndeadly/switch2_controller_research の解析）
     // ・WinUSB は1つのプログラムしか開けないため，Steam が起動中だと開けない（エラー5）
     //-------------------------------------------------------------------------------
-    internal sealed class Switch2ProController : IDisposable
+    internal sealed class Switch2ProController : IDisposable, IAnalogController
     {
         private const ushort NintendoVendorId = 0x057E;
         private const ushort Switch2ProProductId = 0x2069;
         private const string VidPidText = "vid_057e&pid_2069";
         private const int ReportLength = 64;
         private const int ReinitializeAfterMilliseconds = 3000;
-        private const float DeadZone = 0.08f;
         private static readonly Guid WinUsbInterfaceGuid = new("6F13725E-EF0E-4FD3-AE5F-B2DE989EC825"); // このコントローラーのインターフェース1
 
         // 初期化の命令（SDL の init_sequence → レポート形式 → プレイヤーランプ → 出力開始。バイトは写したまま）
@@ -46,7 +45,9 @@ namespace Sad2Key
         private long lastReportTicks = Environment.TickCount64;
         private bool disposed;
 
-        public string Name => "Switch 2 Pro Controller";
+        public int PlayerNumber { get; }                               // 何台目か（プレイヤーランプの数）
+
+        public string Name => PlayerNumber == 1 ? "Switch 2 Pro Controller" : $"Switch 2 Pro Controller #{PlayerNumber}";
 
         //-------------------------------------------------------------------------------
         // 最後に読んだスティックの傾き（−1～1。上・右が正。DSUで渡す）
@@ -59,67 +60,94 @@ namespace Sad2Key
         //-------------------------------------------------------------------------------
         // コントローラーを開いて初期化する処理
         //-------------------------------------------------------------------------------
-        private Switch2ProController(SafeFileHandle winUsbFile, IntPtr winUsbHandle, IntPtr hidHandle)
+        private Switch2ProController(SafeFileHandle winUsbFile, IntPtr winUsbHandle, IntPtr hidHandle, int playerNumber)
         {
             this.winUsbFile = winUsbFile;
             this.winUsbHandle = winUsbHandle;
             this.hidHandle = hidHandle;
+            PlayerNumber = playerNumber;
             HidApi.hid_set_nonblocking(hidHandle, 1);
             Initialize();
         }
 
         //-------------------------------------------------------------------------------
-        // つながっている Switch 2 Pro Controller を開く処理（無い・開けない時は null と理由）
+        // つながっている Switch 2 Pro Controller をすべて開く処理（開けなかった理由は messages へ）
+        // 1台は「WinUSBの口（インターフェース1）」と「HIDの口（インターフェース0）」の2つに分かれて見える。
+        // 複数台の時に別の本体どうしを組にしないよう，USBの親の機器のID（例 6&2356d3fd&0）で組み合わせる
         //-------------------------------------------------------------------------------
-        public static Switch2ProController? TryOpen(out string message)
+        public static List<Switch2ProController> Enumerate(List<string> messages)
         {
-            message = string.Empty;
-            var winUsbPath = FindDevicePath(WinUsbInterfaceGuid);
+            var controllers = new List<Switch2ProController>();
+            var hidPaths = EnumerateHidPaths();
 
-            if (winUsbPath is null)
+            foreach (var winUsbPath in FindDevicePaths(WinUsbInterfaceGuid))
             {
-                return null;                                                // つながっていない
+                var key = DeviceKeyFromWinUsbPath(winUsbPath);
+                var hidPath = hidPaths.FirstOrDefault(x => x.Key == key).Path;
+
+                if (hidPath is null)
+                {
+                    messages.Add($"Switch 2 Pro Controller: HID interface was not found ({key})");
+                    continue;
+                }
+
+                var controller = TryOpen(winUsbPath, hidPath, controllers.Count + 1, messages);
+
+                if (controller is not null)
+                {
+                    controllers.Add(controller);
+                }
             }
 
+            return controllers;
+        }
+
+        //-------------------------------------------------------------------------------
+        // 組になった2つの口を開いて初期化する処理
+        //-------------------------------------------------------------------------------
+        private static Switch2ProController? TryOpen(string winUsbPath, string hidPath, int playerNumber, List<string> messages)
+        {
             var file = CreateFile(winUsbPath, GenericRead | GenericWrite, FileShareRead | FileShareWrite, IntPtr.Zero, OpenExisting, FileFlagOverlapped, IntPtr.Zero);
 
             if (file.IsInvalid)
             {
                 var error = Marshal.GetLastWin32Error();
-                message = error == 5
+                messages.Add(error == 5
                     ? "Switch 2 Pro Controller is in use by another app. Quit Steam completely and refresh controllers."
-                    : $"Switch 2 Pro Controller could not be opened (error {error})";
+                    : $"Switch 2 Pro Controller could not be opened (error {error})");
                 file.Dispose();
                 return null;
             }
 
             if (!WinUsb_Initialize(file, out var winUsbHandle))
             {
-                message = $"Switch 2 Pro Controller: WinUSB initialization failed (error {Marshal.GetLastWin32Error()})";
+                messages.Add($"Switch 2 Pro Controller: WinUSB initialization failed (error {Marshal.GetLastWin32Error()})");
                 file.Dispose();
                 return null;
             }
 
             SetPipeTimeout(winUsbHandle, 0x02, 1000);
             SetPipeTimeout(winUsbHandle, 0x82, 100);
-            var hidHandle = OpenHid();
+            HidApi.hid_init();
+            var hidHandle = HidApi.hid_open_path(hidPath);
 
             if (hidHandle == IntPtr.Zero)
             {
-                message = "Switch 2 Pro Controller: HID interface was not found";
+                messages.Add("Switch 2 Pro Controller: HID interface could not be opened");
                 WinUsb_Free(winUsbHandle);
                 file.Dispose();
                 return null;
             }
 
-            return new Switch2ProController(file, winUsbHandle, hidHandle);
+            return new Switch2ProController(file, winUsbHandle, hidHandle, playerNumber);
         }
 
         //-------------------------------------------------------------------------------
-        // HIDのインターフェース0を hidapi で開く処理
+        // HIDの口（インターフェース0）のパスと，その本体のID を hidapi で集める処理
         //-------------------------------------------------------------------------------
-        private static IntPtr OpenHid()
+        private static List<(string Key, string Path)> EnumerateHidPaths()
         {
+            var result = new List<(string Key, string Path)>();
             HidApi.hid_init();
             var topPointer = HidApi.hid_enumerate(NintendoVendorId, Switch2ProProductId);
             var currentPointer = topPointer;
@@ -132,12 +160,7 @@ namespace Sad2Key
 
                     if (deviceInfo.InterfaceNumber is 0 or -1 && !string.IsNullOrWhiteSpace(deviceInfo.Path))
                     {
-                        var handle = HidApi.hid_open_path(deviceInfo.Path);
-
-                        if (handle != IntPtr.Zero)
-                        {
-                            return handle;
-                        }
+                        result.Add((DeviceKeyFromHidPath(deviceInfo.Path), deviceInfo.Path));
                     }
 
                     currentPointer = deviceInfo.Next;
@@ -151,7 +174,56 @@ namespace Sad2Key
                 }
             }
 
-            return IntPtr.Zero;
+            return result;
+        }
+
+        //-------------------------------------------------------------------------------
+        // WinUSBの口のパス（\\?\usb#vid_057e&pid_2069&mi_01#6&2356d3fd&0&0001#{...}）から本体のIDを取る処理
+        // インスタンスIDの最後の「&0001」（インターフェースの番号）を除いた部分が，同じ本体で共通
+        //-------------------------------------------------------------------------------
+        private static string DeviceKeyFromWinUsbPath(string path)
+        {
+            var parts = path.Split('#');
+            return parts.Length >= 3 ? TrimInterfaceSuffix(parts[2]) : path.ToLowerInvariant();
+        }
+
+        //-------------------------------------------------------------------------------
+        // HIDの口のパスから本体のIDを取る処理
+        // HIDの機器（HID\...\7&763804&0&0000）の親が USB の MI_00（USB\...\6&2356d3fd&0&0000）なので，親をたどる
+        //-------------------------------------------------------------------------------
+        private static string DeviceKeyFromHidPath(string path)
+        {
+            var parts = path.Split('#');
+
+            if (parts.Length < 3)
+            {
+                return path.ToLowerInvariant();
+            }
+
+            var bus = parts[0][(parts[0].LastIndexOf('\\') + 1)..];             // 「\\?\hid」の「hid」
+            var instanceId = $@"{bus}\{parts[1]}\{parts[2]}";
+
+            if (CM_Locate_DevNodeW(out var node, instanceId, 0) == 0 && CM_Get_Parent(out var parent, node, 0) == 0)
+            {
+                var buffer = new char[512];
+
+                if (CM_Get_Device_IDW(parent, buffer, buffer.Length, 0) == 0)
+                {
+                    var parentId = new string(buffer).TrimEnd('\0');
+                    return TrimInterfaceSuffix(parentId[(parentId.LastIndexOf('\\') + 1)..]);
+                }
+            }
+
+            return TrimInterfaceSuffix(parts[2]);
+        }
+
+        //-------------------------------------------------------------------------------
+        // インスタンスIDの最後の「&xxxx」を除いて小文字にする処理
+        //-------------------------------------------------------------------------------
+        private static string TrimInterfaceSuffix(string instance)
+        {
+            var lastAmpersand = instance.LastIndexOf('&');
+            return (lastAmpersand > 0 ? instance[..lastAmpersand] : instance).ToLowerInvariant();
         }
 
         //-------------------------------------------------------------------------------
@@ -161,6 +233,14 @@ namespace Sad2Key
         {
             foreach (var command in InitializeCommands)
             {
+                if (command[0] == 0x09)
+                {
+                    var led = (byte[])command.Clone();
+                    led[8] = (byte)((1 << Math.Clamp(PlayerNumber, 1, 4)) - 1);   // プレイヤーランプ：1台目 0x1，2台目 0x3，3台目 0x7，4台目 0xF
+                    SendCommand(led);
+                    continue;
+                }
+
                 SendCommand(command);
             }
 
@@ -248,6 +328,8 @@ namespace Sad2Key
                 return false;                                               // 抜けた
             }
 
+            readLength = DrainToLatest(hidHandle, report, readLength, 0x09);
+
             if (readLength == 0 || report[0] != 0x09 || readLength < 12)
             {
                 if (Environment.TickCount64 - lastReportTicks > ReinitializeAfterMilliseconds)
@@ -271,6 +353,38 @@ namespace Sad2Key
             }
 
             return true;
+        }
+
+        //-------------------------------------------------------------------------------
+        // 溜まっているレポートを読み捨てて，いちばん新しい入力のレポートを report へ入れる処理
+        // （読む方が遅れると古い入力から順に処理して遅れが積み上がる。2台以上の時に目立った）
+        //-------------------------------------------------------------------------------
+        internal static int DrainToLatest(IntPtr handle, byte[] report, int readLength, params byte[] inputReportIds)
+        {
+            if (readLength <= 0)
+            {
+                return readLength;
+            }
+
+            var newer = new byte[report.Length];
+
+            for (var count = 0; count < 64; count++)
+            {
+                var length = HidApi.hid_read_timeout(handle, newer, new UIntPtr((uint)newer.Length), 0);
+
+                if (length <= 0)
+                {
+                    break;
+                }
+
+                if (Array.IndexOf(inputReportIds, newer[0]) >= 0)
+                {
+                    Array.Copy(newer, report, newer.Length);
+                    readLength = length;
+                }
+            }
+
+            return readLength;
         }
 
         //-------------------------------------------------------------------------------
@@ -370,16 +484,17 @@ namespace Sad2Key
         }
 
         //-------------------------------------------------------------------------------
-        // 指定のデバイスインターフェースGUIDで，このコントローラーのパスを探す処理
+        // 指定のデバイスインターフェースGUIDで，このコントローラーのパスをすべて集める処理
         //-------------------------------------------------------------------------------
-        private static string? FindDevicePath(Guid interfaceGuid)
+        private static List<string> FindDevicePaths(Guid interfaceGuid)
         {
+            var paths = new List<string>();
             var guid = interfaceGuid;
             var infoSet = SetupDiGetClassDevs(ref guid, IntPtr.Zero, IntPtr.Zero, DigcfPresent | DigcfDeviceInterface);
 
             if (infoSet == IntPtr.Zero || infoSet == new IntPtr(-1))
             {
-                return null;
+                return paths;
             }
 
             try
@@ -390,7 +505,7 @@ namespace Sad2Key
 
                     if (!SetupDiEnumDeviceInterfaces(infoSet, IntPtr.Zero, ref guid, index, ref interfaceData))
                     {
-                        return null;
+                        return paths;
                     }
 
                     SetupDiGetDeviceInterfaceDetail(infoSet, ref interfaceData, IntPtr.Zero, 0, out var requiredSize, IntPtr.Zero);
@@ -406,7 +521,7 @@ namespace Sad2Key
 
                             if (path is not null && path.Contains(VidPidText, StringComparison.OrdinalIgnoreCase))
                             {
-                                return path;
+                                paths.Add(path);
                             }
                         }
                     }
@@ -470,20 +585,7 @@ namespace Sad2Key
 
             public float NormalizeY(int raw) => Normalize(raw, CenterY, PlusY, MinusY);
 
-            //-------------------------------------------------------------------------------
-            // 生の値を −1～1 にし，真ん中の遊び（DeadZone）を除く処理
-            //-------------------------------------------------------------------------------
-            private static float Normalize(int raw, int center, int plus, int minus)
-            {
-                var value = Math.Clamp((raw - center) / (float)(raw >= center ? plus : minus), -1f, 1f);
-
-                if (MathF.Abs(value) < DeadZone)
-                {
-                    return 0f;
-                }
-
-                return (value - DeadZone * MathF.Sign(value)) / (1f - DeadZone);
-            }
+            private static float Normalize(int raw, int center, int plus, int minus) => StickMath.Normalize(raw, center, plus, minus);
         }
 
         // ---- Windows API（SetupAPI・WinUSB） ----
@@ -520,6 +622,15 @@ namespace Sad2Key
 
         [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "CreateFileW")]
         private static extern SafeFileHandle CreateFile(string fileName, uint access, uint share, IntPtr security, uint creation, uint flags, IntPtr template);
+
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+        private static extern int CM_Locate_DevNodeW(out uint devInst, string deviceId, int flags);
+
+        [DllImport("cfgmgr32.dll")]
+        private static extern int CM_Get_Parent(out uint parent, uint devInst, int flags);
+
+        [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)]
+        private static extern int CM_Get_Device_IDW(uint devInst, char[] buffer, int length, int flags);
 
         [DllImport("winusb.dll", SetLastError = true)]
         private static extern bool WinUsb_Initialize(SafeFileHandle deviceHandle, out IntPtr interfaceHandle);

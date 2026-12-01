@@ -23,7 +23,7 @@ namespace Sad2Key
         private readonly TableLayoutPanel tilesGrid;
         private readonly TileButton dsuPortTile;                       // DSUタブのタイル：ポート
         private readonly TileButton dsuClientsTile;                    // DSUタブのタイル：つながっているクライアント数
-        private readonly TileButton dsuGuideTile;                      // DSUタブのタイル：Dolphinでの設定の案内
+        private readonly TileButton dsuPadsTile;                       // DSUタブのタイル：どのコントローラーを何番（Pad 1～4）に渡すか
         private readonly System.Windows.Forms.Timer dsuStatusTimer = new() { Interval = 1000 };
         private readonly TileButton statusTile;
         private readonly TileButton controllerTile;
@@ -52,7 +52,9 @@ namespace Sad2Key
         private readonly List<DeviceInfo> devices = [];
         private readonly List<ProfileInfo> profiles = [];
         private readonly List<SwitchHidController> switchHidControllers = [];
-        private Switch2ProController? switch2Controller;                // USB有線の Switch 2 Pro Controller（1台）
+        private readonly List<Switch2ProController> switch2Controllers = []; // USB有線の Switch 2 Pro Controller（何台でも）
+        private readonly List<string> dsuPadOrder = [];                // DSUで渡す順（コントローラーの表示名。Padsタイルで並べ替える）
+        private List<DeviceInfo> dsuPads = [];                         // 動かしている間，Pad 1～4 に割り当てたコントローラー
         private DsuServer? dsuServer;                                  // DSUタブで動かしている間だけ作る
         private OutputMode outputMode = OutputMode.Keyboard;
         private int dsuPort = DsuServer.DefaultPort;
@@ -95,6 +97,7 @@ namespace Sad2Key
             theme = Theme.FromMode(Enum.TryParse<ThemeMode>(settings?.Theme, true, out var savedMode) ? savedMode : ThemeMode.Dark);
             outputMode = Enum.TryParse<OutputMode>(settings?.OutputMode, true, out var savedOutputMode) ? savedOutputMode : OutputMode.Keyboard;
             dsuPort = settings?.DsuPort is > 0 and < 65536 ? settings.DsuPort : DsuServer.DefaultPort;
+            dsuPadOrder.AddRange(settings?.DsuPadOrder ?? []);
             keySender = new KeySender(AppendLog);
             inputEngine = new InputEngine(keySender, keyMappings, AppendLog);
 
@@ -104,7 +107,7 @@ namespace Sad2Key
             tilesGrid = new TableLayoutPanel();
             dsuPortTile = new TileButton();
             dsuClientsTile = new TileButton();
-            dsuGuideTile = new TileButton();
+            dsuPadsTile = new TileButton();
             statusTile = new TileButton();
             controllerTile = new TileButton();
             profileTile = new TileButton();
@@ -234,9 +237,8 @@ namespace Sad2Key
             dsuPortTile.Click += DsuPortTile_Click;
             ConfigureTile(dsuClientsTile, Glyphs.Play, "Connected clients", false);
             dsuClientsTile.Interactive = false;
-            ConfigureTile(dsuGuideTile, Glyphs.Game, "Dolphin setup", false);
-            dsuGuideTile.Interactive = false;
-            dsuGuideTile.Subtitle = "Controllers > Alternate Input Sources > DSU";
+            ConfigureTile(dsuPadsTile, Glyphs.Game, "Pads", true);
+            dsuPadsTile.Click += DsuPadsTile_Click;
 
             ConfigureTile(controllerTile, Glyphs.Game, "Controller", true);
             controllerTile.Click += ControllerTile_Click;
@@ -394,7 +396,7 @@ namespace Sad2Key
             rootLayout.BackColor = theme.Background;
 
             foreach (var tile in new[] { keyboardTab, dsuTab, statusTile, controllerTile, profileTile, sidewaysTile, inputLogTile, testKeyTile, themeTile,
-                                         dsuPortTile, dsuClientsTile, dsuGuideTile })
+                                         dsuPortTile, dsuClientsTile, dsuPadsTile })
             {
                 tile.Theme = theme;
             }
@@ -473,6 +475,93 @@ namespace Sad2Key
             var clientCount = dsuServer?.ClientCount ?? 0;
             dsuClientsTile.IsOn = clientCount > 0;
             dsuClientsTile.Subtitle = dsuServer is null ? "Server stopped" : clientCount == 0 ? "Waiting for Dolphin" : $"{clientCount} client(s)";
+            dsuPadsTile.Enabled = !isRunning;
+            var pads = isRunning && dsuServer is not null ? dsuPads : GetDsuPadCandidates();
+            dsuPadsTile.Subtitle = pads.Count == 0
+                ? "No controller"
+                : string.Join("  ·  ", pads.Select((x, i) => $"{i + 1}: {ShortName(x)}"));
+        }
+
+        //-------------------------------------------------------------------------------
+        // DSUで渡すコントローラーを Pad 1～4 の順に並べる処理
+        // Controller で1台を選んでいればその1台だけ（Pad 1）。All なら Switch 系の直接読み取り（USB・Switch HID）を全部
+        // （RawGameController などは同じ本体が別の経路で重ねて見えることがあるので，All には入れない）
+        //-------------------------------------------------------------------------------
+        private List<DeviceInfo> GetDsuPadCandidates()
+        {
+            if (selectedDevice is null)
+            {
+                return [];
+            }
+
+            if (selectedDevice.Source != InputSource.All)
+            {
+                return [selectedDevice];
+            }
+
+            var candidates = devices.Where(x => x.Source is InputSource.Switch2Usb or InputSource.SwitchHid).ToList();
+            return candidates
+                .OrderBy(x => dsuPadOrder.IndexOf(x.ToString()) is var index && index >= 0 ? index : int.MaxValue)
+                .ThenBy(x => candidates.IndexOf(x))
+                .Take(DsuServer.MaxPads)
+                .ToList();
+        }
+
+        //-------------------------------------------------------------------------------
+        // タイルに出す短い名前（経路の括弧書きを除く）
+        //-------------------------------------------------------------------------------
+        private static string ShortName(DeviceInfo device)
+        {
+            return device.Name.Replace("Switch 2 Pro Controller", "Switch 2 Pro", StringComparison.Ordinal);
+        }
+
+        //-------------------------------------------------------------------------------
+        // Padsタイル押下時に，コントローラーを何番に渡すかを選ぶメニューを開く処理
+        //-------------------------------------------------------------------------------
+        private void DsuPadsTile_Click(object? sender, EventArgs e)
+        {
+            deviceMenu.Items.Clear();
+            var pads = GetDsuPadCandidates();
+
+            if (selectedDevice?.Source != InputSource.All)
+            {
+                deviceMenu.Items.Add(ThemedMenu.CreateItem("Use all Switch controllers (Controller > All detected controllers)",
+                    (_, _) => SelectDevice(devices.FirstOrDefault(x => x.Source == InputSource.All))));
+                ShowTileMenu(deviceMenu, dsuPadsTile);
+                return;
+            }
+
+            for (var padIndex = 0; padIndex < pads.Count; padIndex++)
+            {
+                foreach (var device in pads)
+                {
+                    var capturedDevice = device;
+                    var capturedPad = padIndex;
+                    var isCurrent = pads[padIndex] == device;
+                    deviceMenu.Items.Add(ThemedMenu.CreateItem($"Pad {padIndex + 1}:  {device}", (_, _) => MoveDsuPad(capturedDevice, capturedPad), isCurrent));
+                }
+
+                if (padIndex < pads.Count - 1)
+                {
+                    deviceMenu.Items.Add(new ToolStripSeparator());
+                }
+            }
+
+            ShowTileMenu(deviceMenu, dsuPadsTile);
+        }
+
+        //-------------------------------------------------------------------------------
+        // コントローラーを指定の番号へ移す処理（入れ替わった方は空いた番号へ）
+        //-------------------------------------------------------------------------------
+        private void MoveDsuPad(DeviceInfo device, int padIndex)
+        {
+            var order = GetDsuPadCandidates().Select(x => x.ToString()).ToList();
+            order.Remove(device.ToString());
+            order.Insert(Math.Min(padIndex, order.Count), device.ToString());
+            dsuPadOrder.Clear();
+            dsuPadOrder.AddRange(order);
+            SaveSettings();
+            UpdateStatusTile();
         }
 
         //-------------------------------------------------------------------------------
@@ -501,15 +590,15 @@ namespace Sad2Key
 
             tilesGrid.SuspendLayout();
 
-            foreach (var tile in new[] { profileTile, sidewaysTile, testKeyTile, dsuPortTile, dsuClientsTile, dsuGuideTile })
+            foreach (var tile in new[] { profileTile, sidewaysTile, testKeyTile, dsuPortTile, dsuClientsTile, dsuPadsTile })
             {
                 tilesGrid.Controls.Remove(tile);
             }
 
-            // タイルの並び：Controller・（Profile / DSU server）・（Joy-Con横持ち / クライアント数）・Input log・（Test key / Dolphinの案内）・Theme
+            // タイルの並び：Controller・（Profile / DSU server）・（Joy-Con横持ち / クライアント数）・Input log・（Test key / Pads）・Theme
             tilesGrid.Controls.Add(isDsu ? dsuPortTile : profileTile, 1, 0);
             tilesGrid.Controls.Add(isDsu ? dsuClientsTile : sidewaysTile, 0, 1);
-            tilesGrid.Controls.Add(isDsu ? dsuGuideTile : testKeyTile, 0, 2);
+            tilesGrid.Controls.Add(isDsu ? dsuPadsTile : testKeyTile, 0, 2);
             tilesGrid.ResumeLayout();
 
             stateListView.Columns[1].Text = isDsu ? "DSU button" : "Key";
@@ -822,7 +911,7 @@ namespace Sad2Key
         {
             try
             {
-                var settings = new AppSettings(profileDirectory, joyConSidewaysStick, theme.Mode.ToString(), isLogCollapsed, outputMode.ToString(), dsuPort);
+                var settings = new AppSettings(profileDirectory, joyConSidewaysStick, theme.Mode.ToString(), isLogCollapsed, outputMode.ToString(), dsuPort, [.. dsuPadOrder]);
                 File.WriteAllText(settingsPath, JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8);
             }
             catch (Exception exception)
@@ -1498,17 +1587,18 @@ namespace Sad2Key
             devices.Clear();
             devices.Add(DeviceInfo.AllDevices);
 
-            // Switch 2 Pro Controller（USB有線）：Steam が起動中だと開けないので，その時は理由をログに出す
-            switch2Controller = Switch2ProController.TryOpen(out var switch2Message);
+            // Switch 2 Pro Controller（USB有線。何台でも）：Steam が起動中だと開けないので，その時は理由をログに出す
+            var switch2Messages = new List<string>();
 
-            if (switch2Message.Length > 0)
+            foreach (var switch2Controller in Switch2ProController.Enumerate(switch2Messages))
             {
-                AppendLog(switch2Message);
+                switch2Controllers.Add(switch2Controller);
+                devices.Add(new DeviceInfo(InputSource.Switch2Usb, 0, switch2Controller.Name, null, null, null, switch2Controller));
             }
 
-            if (switch2Controller is not null)
+            foreach (var message in switch2Messages)
             {
-                devices.Add(new DeviceInfo(InputSource.Switch2Usb, 0, switch2Controller.Name, null, null, null, switch2Controller));
+                AppendLog(message);
             }
 
             foreach (var switchHidController in SwitchHidController.Enumerate())
@@ -1621,7 +1711,14 @@ namespace Sad2Key
                     return;
                 }
 
+                dsuPads = GetDsuPadCandidates();
+                dsuServer.SetConnectedPadCount(dsuPads.Count);
                 dsuStatusTimer.Start();
+
+                for (var padIndex = 0; padIndex < dsuPads.Count; padIndex++)
+                {
+                    AppendLog($"DSU pad {padIndex + 1}: {dsuPads[padIndex]}");
+                }
             }
 
             inputEngine.ReleaseAll();
@@ -1632,14 +1729,14 @@ namespace Sad2Key
             focusSinkTextBox.Focus();
             UpdateStatusTile();
             AppendLog(outputMode == OutputMode.Dsu
-                ? $"DSU server started: 127.0.0.1:{dsuPort}  ·  {activeDevice}"
+                ? $"DSU server started: 127.0.0.1:{dsuPort}  ·  {dsuPads.Count} pad(s)"
                 : $"Mapping started: {activeDevice}");
         }
 
         //-------------------------------------------------------------------------------
-        // 押下中の入力名（とSwitch 2のスティックの傾き）からDSUで渡す入力を作る処理
+        // 押下中の入力名（とスティックの傾き）からDSUで渡す入力を作る処理
         //-------------------------------------------------------------------------------
-        private static DsuPadState BuildDsuState(HashSet<string> inputs, Switch2ProController? analogSource)
+        private static DsuPadState BuildDsuState(HashSet<string> inputs, IAnalogController? analogSource)
         {
             var buttons = DsuButtons.None;
 
@@ -1699,7 +1796,7 @@ namespace Sad2Key
 
             if (dsuServer is not null)
             {
-                dsuServer.SetState(DsuPadState.Neutral);                    // 押したまま止まらないよう，離した状態を送ってから止める
+                dsuServer.ReleaseAll();                                     // 押したまま止まらないよう，離した状態を送ってから止める
                 dsuServer.Dispose();
                 dsuServer = null;
             }
@@ -1717,6 +1814,12 @@ namespace Sad2Key
         //-------------------------------------------------------------------------------
         private async Task PollInputLoop(CancellationToken cancellationToken)
         {
+            if (dsuServer is not null)
+            {
+                await PollDsuLoop(cancellationToken);
+                return;
+            }
+
             while (!cancellationToken.IsCancellationRequested)
             {
                 var device = activeDevice;
@@ -1737,20 +1840,7 @@ namespace Sad2Key
                     return;
                 }
 
-                var server = dsuServer;
-
-                if (server is not null)
-                {
-                    // DSUタブ：キーは押さず，DSUで渡す（スティックは Switch 2 なら傾きのまま）
-                    var analogSource = device.Switch2Controller
-                        ?? (device.Source == InputSource.All ? devices.FirstOrDefault(x => x.Switch2Controller is not null)?.Switch2Controller : null);
-                    server.SetState(BuildDsuState(currentInputs, analogSource));
-                }
-                else
-                {
-                    inputEngine.Update(currentInputs, Environment.TickCount64);   // 長押し判定とタップ解除もここで進む
-                }
-
+                inputEngine.Update(currentInputs, Environment.TickCount64);   // 長押し判定とタップ解除もここで進む
                 QueueStateViewUpdate(currentInputs);
 
                 if (device.Source is InputSource.SwitchHid or InputSource.Switch2Usb)
@@ -1770,9 +1860,95 @@ namespace Sad2Key
         }
 
         //-------------------------------------------------------------------------------
+        // DSUタブ：Pad 1～4 に割り当てたコントローラーを，1台ごとに別のタスクで読んでそれぞれの番号で渡す処理
+        // （1つの繰り返しで順に読んで Task.Delay(1) で休むと，Windows では実際に約15ms休んで読む方が遅れ，
+        //   溜まった入力を古い順に処理して遅れが積み上がった。2026-12-01）
+        //-------------------------------------------------------------------------------
+        private async Task PollDsuLoop(CancellationToken cancellationToken)
+        {
+            var pads = dsuPads;
+            var padInputs = new HashSet<string>[pads.Count];               // 一覧で光らせる用（台ごとの最新）
+            var disconnected = 0;
+
+            for (var padIndex = 0; padIndex < pads.Count; padIndex++)
+            {
+                padInputs[padIndex] = [];
+            }
+
+            var tasks = pads.Select((device, padIndex) => Task.Run(async () =>
+            {
+                var analogSource = (IAnalogController?)device.Switch2Controller ?? device.SwitchHidController;
+                var waitsForReport = device.Source is InputSource.SwitchHid or InputSource.Switch2Usb;
+
+                while (!cancellationToken.IsCancellationRequested)
+                {
+                    var server = dsuServer;
+
+                    if (server is null)
+                    {
+                        return;
+                    }
+
+                    if (!TryGetPressedInputs(device, devices, out var inputs, 8))
+                    {
+                        if (Interlocked.Exchange(ref disconnected, 1) == 0)        // 何台抜けても止めるのは1回だけ
+                        {
+                            BeginInvoke(() =>
+                            {
+                                AppendLog($"Controller disconnected: {device}");
+                                StopMapping();
+                                RefreshDevices();
+                            });
+                        }
+
+                        return;
+                    }
+
+                    server.SetState(padIndex, BuildDsuState(inputs, analogSource));
+                    padInputs[padIndex] = inputs;
+
+                    if (padIndex == 0)
+                    {
+                        var merged = new HashSet<string>();
+
+                        foreach (var padInput in padInputs)
+                        {
+                            merged.UnionWith(padInput);
+                        }
+
+                        QueueStateViewUpdate(merged);
+                    }
+
+                    if (waitsForReport)
+                    {
+                        continue;                                           // HIDの読み取りが次の入力まで待ってくれるので休まない
+                    }
+
+                    try
+                    {
+                        await Task.Delay(1, cancellationToken);
+                    }
+                    catch (TaskCanceledException)
+                    {
+                        return;
+                    }
+                }
+            }, cancellationToken)).ToArray();
+
+            try
+            {
+                await Task.WhenAll(tasks);
+            }
+            catch (OperationCanceledException)
+            {
+                // 止めた時
+            }
+        }
+
+        //-------------------------------------------------------------------------------
         // 選択中コントローラーの押下中入力を取得する処理
         //-------------------------------------------------------------------------------
-        private static bool TryGetPressedInputs(DeviceInfo device, List<DeviceInfo> allDevices, out HashSet<string> inputs)
+        private static bool TryGetPressedInputs(DeviceInfo device, List<DeviceInfo> allDevices, out HashSet<string> inputs, int hidTimeout = 5)
         {
             inputs = [];
 
@@ -1816,7 +1992,7 @@ namespace Sad2Key
                     return false;
                 }
 
-                return device.SwitchHidController.TryGetPressedInputs(out inputs, 5);
+                return device.SwitchHidController.TryGetPressedInputs(out inputs, hidTimeout);
             }
 
             if (device.Source == InputSource.Switch2Usb)
@@ -1826,7 +2002,7 @@ namespace Sad2Key
                     return false;
                 }
 
-                return device.Switch2Controller.TryGetPressedInputs(out inputs, 5);
+                return device.Switch2Controller.TryGetPressedInputs(out inputs, hidTimeout);
             }
 
             if (device.Source == InputSource.RawGameController)
@@ -2161,8 +2337,12 @@ namespace Sad2Key
             }
 
             switchHidControllers.Clear();
-            switch2Controller?.Dispose();                                   // WinUSB を放す（Steam など他のアプリが使えるように）
-            switch2Controller = null;
+            foreach (var switch2Controller in switch2Controllers)
+            {
+                switch2Controller.Dispose();                                // WinUSB を放す（Steam など他のアプリが使えるように）
+            }
+
+            switch2Controllers.Clear();
         }
 
         //-------------------------------------------------------------------------------
@@ -2212,7 +2392,7 @@ namespace Sad2Key
         }
 
         private sealed record AppSettings(string ProfileDirectory, bool JoyConSidewaysStick = true, string Theme = "Dark", bool LogCollapsed = false,
-                                          string OutputMode = "Keyboard", int DsuPort = DsuServer.DefaultPort);
+                                          string OutputMode = "Keyboard", int DsuPort = DsuServer.DefaultPort, string[]? DsuPadOrder = null);
 
         //-------------------------------------------------------------------------------
         // 出力の種類（上のタブ）

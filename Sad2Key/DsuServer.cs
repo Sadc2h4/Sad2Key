@@ -7,28 +7,29 @@ namespace Sad2Key
     //-------------------------------------------------------------------------------
     // DSU（cemuhook）サーバー：コントローラー入力をUDPでDolphinなどのエミュレーターへ渡す
     // Dolphinの「Alternate Input Sources（DSU Client）」に 127.0.0.1 と同じポートを登録すると
-    // コントローラーの一覧に「DSU」の機器として出る（パッド番号0の1台だけを公開する）
+    // コントローラーの一覧に「DSUClient/0～3」の機器として出る（パッド番号0～3の4台まで。1台ずつ別の番号で渡す）
     //-------------------------------------------------------------------------------
     internal sealed class DsuServer : IDisposable
     {
         public const int DefaultPort = 26770;
+        public const int MaxPads = 4;
 
         private const ushort ProtocolVersion = 1001;
         private const uint MessageVersion = 0x100000;
         private const uint MessageListPorts = 0x100001;
         private const uint MessagePadData = 0x100002;
         private const int ClientTimeoutMilliseconds = 5000;
-        private static readonly byte[] PadMac = [0x00, 0x00, 0x00, 0x00, 0x00, 0x01];
 
         private readonly UdpClient udp;
         private readonly uint serverId = (uint)Random.Shared.Next();
-        private readonly Dictionary<IPEndPoint, long> clients = [];
+        private readonly Dictionary<IPEndPoint, ClientSubscription> clients = [];
         private readonly object stateLock = new();
         private readonly CancellationTokenSource cancellation = new();
         private readonly Task receiveTask;
         private readonly Task sendTask;
-        private DsuPadState state = DsuPadState.Neutral;
-        private uint packetCounter;
+        private readonly DsuPadState[] states = [DsuPadState.Neutral, DsuPadState.Neutral, DsuPadState.Neutral, DsuPadState.Neutral];
+        private readonly bool[] connected = new bool[MaxPads];          // つながっている（コントローラーを割り当てた）番号
+        private readonly uint[] packetCounters = new uint[MaxPads];
         private bool disposed;
 
         public int Port { get; }
@@ -60,14 +61,49 @@ namespace Sad2Key
         }
 
         //-------------------------------------------------------------------------------
-        // 今の入力を差し替えて，つながっているクライアントへすぐ送る処理
+        // コントローラーを割り当てる番号を決める処理（0～count−1 がつながっている扱い）
         //-------------------------------------------------------------------------------
-        public void SetState(DsuPadState newState)
+        public void SetConnectedPadCount(int count)
         {
             lock (stateLock)
             {
-                state = newState;
-                Broadcast();
+                for (var pad = 0; pad < MaxPads; pad++)
+                {
+                    connected[pad] = pad < count;
+                    states[pad] = DsuPadState.Neutral;
+                }
+            }
+        }
+
+        //-------------------------------------------------------------------------------
+        // 指定の番号の入力を差し替えて，その番号を購読しているクライアントへすぐ送る処理
+        //-------------------------------------------------------------------------------
+        public void SetState(int pad, DsuPadState newState)
+        {
+            if (pad < 0 || pad >= MaxPads)
+            {
+                return;
+            }
+
+            lock (stateLock)
+            {
+                states[pad] = newState;
+                Broadcast(pad);
+            }
+        }
+
+        //-------------------------------------------------------------------------------
+        // すべての番号を離した状態にして送る処理（止める前に押しっぱなしを残さない）
+        //-------------------------------------------------------------------------------
+        public void ReleaseAll()
+        {
+            lock (stateLock)
+            {
+                for (var pad = 0; pad < MaxPads; pad++)
+                {
+                    states[pad] = DsuPadState.Neutral;
+                    Broadcast(pad);
+                }
             }
         }
 
@@ -117,7 +153,10 @@ namespace Sad2Key
             {
                 lock (stateLock)
                 {
-                    Broadcast();
+                    for (var pad = 0; pad < MaxPads; pad++)
+                    {
+                        Broadcast(pad);
+                    }
                 }
 
                 try
@@ -160,32 +199,58 @@ namespace Sad2Key
                 for (var index = 0; index < count && index < 4 && 8 + index < payload.Length; index++)
                 {
                     var body = new byte[16];
+                    var pad = payload[8 + index];
                     BinaryPrimitives.WriteUInt32LittleEndian(body, MessageListPorts);
-                    WritePortInfo(body.AsSpan(4), payload[8 + index], false);
+
+                    lock (stateLock)
+                    {
+                        WritePortInfo(body.AsSpan(4), pad, pad < MaxPads && connected[pad], false);
+                    }
+
                     Send(body, remote);
                 }
 
                 return;
             }
 
-            if (messageType == MessagePadData)
+            if (messageType == MessagePadData && payload.Length >= 12)
             {
+                // 購読：flags 0＝全部の番号，1＝番号で指定，2＝MACで指定（MACの最後のバイトが 番号＋1）
+                var flags = payload[4];
+                var padId = payload[5];
+                var macLast = payload[11];
+                var now = Environment.TickCount64;
+
                 lock (stateLock)
                 {
-                    clients[remote] = Environment.TickCount64;
-                    Broadcast();
+                    if (!clients.TryGetValue(remote, out var subscription))
+                    {
+                        subscription = new ClientSubscription();
+                        clients[remote] = subscription;
+                    }
+
+                    for (var pad = 0; pad < MaxPads; pad++)
+                    {
+                        var wanted = flags == 0 || ((flags & 1) != 0 && padId == pad) || ((flags & 2) != 0 && macLast == pad + 1);
+
+                        if (wanted)
+                        {
+                            subscription.LastRequest[pad] = now;
+                            Broadcast(pad);
+                        }
+                    }
                 }
             }
         }
 
         //-------------------------------------------------------------------------------
-        // ポート情報（12バイト）を書く処理：パッド番号0だけがつながっている（USB・バッテリー満タン）
+        // ポート情報（12バイト）を書く処理：つながっている番号は USB・バッテリー満タン，MACは 00:00:00:00:00:番号＋1
         //-------------------------------------------------------------------------------
-        private static void WritePortInfo(Span<byte> target, byte padId, bool active)
+        private static void WritePortInfo(Span<byte> target, byte padId, bool isConnected, bool active)
         {
             target[0] = padId;
 
-            if (padId != 0)
+            if (!isConnected)
             {
                 return;                                                     // つながっていない番号は番号以外0
             }
@@ -193,33 +258,44 @@ namespace Sad2Key
             target[1] = 2;                                                  // つながっている
             target[2] = 2;                                                  // ジャイロ付きの機種扱い
             target[3] = 1;                                                  // USB
-            PadMac.CopyTo(target[4..]);
+            target[9] = (byte)(padId + 1);                                  // MAC（target[4..9]）の最後のバイト
             target[10] = 5;                                                 // バッテリー満タン
             target[11] = (byte)(active ? 1 : 0);
         }
 
         //-------------------------------------------------------------------------------
-        // 購読中のクライアント全員へ入力を送る処理（stateLock を持って呼ぶ）
+        // 指定の番号を購読中のクライアントへ入力を送る処理（stateLock を持って呼ぶ）
         //-------------------------------------------------------------------------------
-        private void Broadcast()
+        private void Broadcast(int pad)
         {
-            ExpireClients();
-
-            foreach (var client in clients.Keys)
+            if (!connected[pad])
             {
-                packetCounter++;
-                Send(BuildPadData(state, packetCounter), client);
+                return;
+            }
+
+            ExpireClients();
+            var now = Environment.TickCount64;
+
+            foreach (var (client, subscription) in clients)
+            {
+                if (now - subscription.LastRequest[pad] >= ClientTimeoutMilliseconds)
+                {
+                    continue;                                               // この番号は購読していない
+                }
+
+                packetCounters[pad]++;
+                Send(BuildPadData((byte)pad, states[pad], packetCounters[pad]), client);
             }
         }
 
         //-------------------------------------------------------------------------------
-        // 返事のない（5秒以上購読の更新がない）クライアントを外す処理
+        // 返事のない（どの番号も5秒以上購読の更新がない）クライアントを外す処理
         //-------------------------------------------------------------------------------
         private void ExpireClients()
         {
             var now = Environment.TickCount64;
 
-            foreach (var client in clients.Where(x => now - x.Value >= ClientTimeoutMilliseconds).Select(x => x.Key).ToList())
+            foreach (var client in clients.Where(x => x.Value.LastRequest.All(t => now - t >= ClientTimeoutMilliseconds)).Select(x => x.Key).ToList())
             {
                 clients.Remove(client);
             }
@@ -228,11 +304,11 @@ namespace Sad2Key
         //-------------------------------------------------------------------------------
         // 入力のパケット本体（84バイト）を作る処理
         //-------------------------------------------------------------------------------
-        private static byte[] BuildPadData(DsuPadState pad, uint counter)
+        private static byte[] BuildPadData(byte padId, DsuPadState pad, uint counter)
         {
             var body = new byte[84];
             BinaryPrimitives.WriteUInt32LittleEndian(body, MessagePadData);
-            WritePortInfo(body.AsSpan(4), 0, true);
+            WritePortInfo(body.AsSpan(4), padId, true, true);
             BinaryPrimitives.WriteUInt32LittleEndian(body.AsSpan(16), counter);
 
             var b = pad.Buttons;
@@ -349,6 +425,14 @@ namespace Sad2Key
 
             cancellation.Dispose();
         }
+    }
+
+    //-------------------------------------------------------------------------------
+    // 1つのクライアントが番号ごとに最後に購読を頼んだ時刻（Environment.TickCount64。頼んでいなければ long.MinValue）
+    //-------------------------------------------------------------------------------
+    internal sealed class ClientSubscription
+    {
+        public long[] LastRequest { get; } = [long.MinValue / 2, long.MinValue / 2, long.MinValue / 2, long.MinValue / 2];
     }
 
     //-------------------------------------------------------------------------------

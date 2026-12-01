@@ -2,7 +2,7 @@ using System.Runtime.InteropServices;
 
 namespace Sad2Key
 {
-    internal sealed class SwitchHidController : IDisposable
+    internal sealed class SwitchHidController : IDisposable, IAnalogController
     {
         private const ushort NintendoVendorId = 0x057E;
         private const ushort LeftJoyConProductId = 0x2006;
@@ -19,6 +19,15 @@ namespace Sad2Key
 
         public string Name { get; }
         public string Path { get; }
+
+        //-------------------------------------------------------------------------------
+        // 最後に読んだスティックの傾き（−1～1。上・右が正。DSUで渡す）
+        // 補正値は読まず，真ん中2048・幅1400の目安で計算する（Joy-Con単体は持っている方のスティックを Left に入れる）
+        //-------------------------------------------------------------------------------
+        public float LeftX { get; private set; }
+        public float LeftY { get; private set; }
+        public float RightX { get; private set; }
+        public float RightY { get; private set; }
 
         //-------------------------------------------------------------------------------
         // Joy-Con単体のスティックを横持ち（レールが上）基準でPOVへ変換するか
@@ -173,6 +182,7 @@ namespace Sad2Key
             inputs = [];
             var report = new byte[ReportLength];
             var readLength = HidApi.hid_read_timeout(handle, report, new UIntPtr(ReportLength), timeoutMilliseconds);
+            readLength = Switch2ProController.DrainToLatest(handle, report, readLength, 0x30, 0x31);   // 溜まった古い入力は読み捨てる
 
             if (readLength <= 0)
             {
@@ -344,11 +354,27 @@ namespace Sad2Key
         {
             var offset = isLeft ? 6 : 9;
             AddStickInputs(inputs, report, offset, "SwitchAxis");
+            (LeftX, LeftY) = ReadAnalogStick(report, offset);
+
+            if (isPro)
+            {
+                (RightX, RightY) = ReadAnalogStick(report, 9);
+            }
 
             if (isPro)
             {
                 AddStickInputs(inputs, report, 9, "SwitchRightAxis");
             }
+        }
+
+        //-------------------------------------------------------------------------------
+        // 指定位置のスティックの傾き（−1～1）を求める処理
+        //-------------------------------------------------------------------------------
+        private static (float X, float Y) ReadAnalogStick(byte[] report, int offset)
+        {
+            var x = report[offset] | ((report[offset + 1] & 0x0F) << 8);
+            var y = (report[offset + 1] >> 4) | (report[offset + 2] << 4);
+            return (StickMath.Normalize(x, 2048, 1400, 1400), StickMath.Normalize(y, 2048, 1400, 1400));
         }
 
         //-------------------------------------------------------------------------------

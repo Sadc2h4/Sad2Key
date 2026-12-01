@@ -37,14 +37,15 @@ Switch系コントローラーを HID で直接読み取る経路を持ち,JoyTo
 | 入力の確認 / Input monitor | 押されている入力の行がアクセント色で光ります. 割り当てのない入力も名前を確認できます. |
 | テーマ / Theme | Dark / Light をタイルで切替できます. タイトルバーとスクロールバーも追従します. |
 | Switch 2 Pro Controller / USB | Nintendo Switch 2 Pro Controller を USB 有線で,Steam なしで直接読み取ります. R と ZR,GL / GR / C も別々の入力として扱えます. |
-| Dolphin 直結 (DSU) / DSU server | `Dolphin (DSU)` タブで,コントローラー入力をキーボードではなく DSU (cemuhook) で Dolphin などのエミュレーターへ渡します. スティックはアナログのまま渡ります. |
+| Dolphin 直結 (DSU) / DSU server | `Dolphin (DSU)` タブで,コントローラー入力をキーボードではなく DSU (cemuhook) で Dolphin などのエミュレーターへ渡します. 最大4台を Pad 1～4 として別々に渡せます. スティックはアナログのまま渡ります. |
 | ポータブル / Portable | 設定 (`settings.json` / `keymap.json`) は exe と同じフォルダに保存します. レジストリや `%APPDATA%` は使いません. |
 
 ## Latest Changes / v1.1
 
 - 上部にタブを追加し,`Keyboard` (従来のキー変換) と `Dolphin (DSU)` を切り替えられるようにしました.
 - `Dolphin (DSU)` タブ: 入力を DSU (cemuhook) サーバーとして公開します (既定 `127.0.0.1:26770`). ポートの変更,接続中のクライアント数の表示に対応しています.
-- Nintendo Switch 2 Pro Controller (USB 有線) に対応しました. Steam を使わずに初期化して読み取るため,R と ZR が一緒になる問題が起きません. `Keyboard` タブでも使えます (GL / GR / C は `Button15` / `Button16` / `Button17`).
+- 最大4台を Pad 1～4 として別々に渡せます (`Controller` で `All detected controllers` を選んだとき). どのコントローラーを何番にするかは `Pads` タイルで選べます.
+- Nintendo Switch 2 Pro Controller (USB 有線) に対応しました. 複数台つないでも本体ごとに正しく初期化し,プレイヤーランプを 1P～4P で点けます. Steam を使わずに初期化して読み取るため,R と ZR が一緒になる問題が起きません. `Keyboard` タブでも使えます (GL / GR / C は `Button15` / `Button16` / `Button17`).
 
 ## v1.0
 
@@ -81,9 +82,10 @@ JoyToKey の `.cfg` を使う場合は,同じフォルダに置くか `Profile >
 ### Dolphin (DSU) タブ
 
 1. 上部の `Dolphin (DSU)` タブを選びます. 必要なら `DSU server` タイルからポートを選びます (既定 26770).
-2. 右下の電源ボタンで開始します. `Connected clients` が `Waiting for Dolphin` になります.
-3. Dolphin の `Controllers` > `Alternate Input Sources` で DSU Client を有効にし, `127.0.0.1` と同じポートを追加します.
-4. Dolphin のコントローラー設定のデバイス一覧に `DSUClient/0/...` が出るので,それを選んでボタンを割り当てます. ボタンは PlayStation 式の名前で出ます (A=Circle, B=Cross, X=Triangle, Y=Square, L/R=L1/R1, ZL/ZR=L2/R2, −=Share, +=Options).
+2. 複数台を使うときは `Controller` で `All detected controllers` を選び,`Pads` タイルで Pad 1～4 の順番を決めます (Switch 2 Pro Controller (USB) と Switch HID のコントローラーが対象). 1台だけ選んだときはそれが Pad 1 になります.
+3. 右下の電源ボタンで開始します. `Connected clients` が `Waiting for Dolphin` になります.
+4. Dolphin の `Controllers` > `Alternate Input Sources` で DSU Client を有効にし, `127.0.0.1` と同じポートを追加します.
+5. Dolphin のコントローラー設定のデバイス一覧に `DSUClient/0/...` (Pad 1) ～ `DSUClient/3/...` (Pad 4) が出るので,プレイヤーごとにそれを選んでボタンを割り当てます. ボタンは PlayStation 式の名前で出ます (A=Circle, B=Cross, X=Triangle, Y=Square, L/R=L1/R1, ZL/ZR=L2/R2, −=Share, +=Options).
 
 ## Controller Notes
 
