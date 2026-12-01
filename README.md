@@ -36,9 +36,17 @@ Switch系コントローラーを HID で直接読み取る経路を持ち,JoyTo
 | Joy-Con 横持ち / Sideways stick | Joy-Con 単体使用時のスティック方向を横持ち基準に回転します. ON/OFF をタイルで切替できます. |
 | 入力の確認 / Input monitor | 押されている入力の行がアクセント色で光ります. 割り当てのない入力も名前を確認できます. |
 | テーマ / Theme | Dark / Light をタイルで切替できます. タイトルバーとスクロールバーも追従します. |
+| Switch 2 Pro Controller / USB | Nintendo Switch 2 Pro Controller を USB 有線で,Steam なしで直接読み取ります. R と ZR,GL / GR / C も別々の入力として扱えます. |
+| Dolphin 直結 (DSU) / DSU server | `Dolphin (DSU)` タブで,コントローラー入力をキーボードではなく DSU (cemuhook) で Dolphin などのエミュレーターへ渡します. スティックはアナログのまま渡ります. |
 | ポータブル / Portable | 設定 (`settings.json` / `keymap.json`) は exe と同じフォルダに保存します. レジストリや `%APPDATA%` は使いません. |
 
-## Latest Changes / v1.0
+## Latest Changes / v1.1
+
+- 上部にタブを追加し,`Keyboard` (従来のキー変換) と `Dolphin (DSU)` を切り替えられるようにしました.
+- `Dolphin (DSU)` タブ: 入力を DSU (cemuhook) サーバーとして公開します (既定 `127.0.0.1:26770`). ポートの変更,接続中のクライアント数の表示に対応しています.
+- Nintendo Switch 2 Pro Controller (USB 有線) に対応しました. Steam を使わずに初期化して読み取るため,R と ZR が一緒になる問題が起きません. `Keyboard` タブでも使えます (GL / GR / C は `Button15` / `Button16` / `Button17`).
+
+## v1.0
 
 - 初回リリースです.
 - Nintendo Switch Pro Controller / Joy-Con L / Joy-Con R を HID で直接読み取る経路を実装しました.
@@ -70,7 +78,16 @@ JoyToKey の `.cfg` を使う場合は,同じフォルダに置くか `Profile >
 7. ゲームやお絵かきソフトなど入力先のウィンドウへフォーカスを移して使います.
 8. 止めるときはもう一度電源ボタンを押します. 押下中のキーはすべて解放されます.
 
+### Dolphin (DSU) タブ
+
+1. 上部の `Dolphin (DSU)` タブを選びます. 必要なら `DSU server` タイルからポートを選びます (既定 26770).
+2. 右下の電源ボタンで開始します. `Connected clients` が `Waiting for Dolphin` になります.
+3. Dolphin の `Controllers` > `Alternate Input Sources` で DSU Client を有効にし, `127.0.0.1` と同じポートを追加します.
+4. Dolphin のコントローラー設定のデバイス一覧に `DSUClient/0/...` が出るので,それを選んでボタンを割り当てます. ボタンは PlayStation 式の名前で出ます (A=Circle, B=Cross, X=Triangle, Y=Square, L/R=L1/R1, ZL/ZR=L2/R2, −=Share, +=Options).
+
 ## Controller Notes
+
+- Switch 2 Pro Controller は USB ケーブルでつないでください. Steam が起動していると Steam がコントローラーを使用するため開けません. Steam を完全に終了してから `Controller` > `Refresh controllers` を選んでください.
 
 - 実行中は `Controller` / `Profile` タイルと `Save` ボタン,一覧の編集が無効になります. 送信した矢印キーや Enter で Sad2Key 自身が誤操作されるのを防ぐためです.
 - `Controller` の選択肢は `〜 (Switch HID)` の個別コントローラーを推奨します. `All detected controllers` は複数経路を同時に見るため,遅延や重複入力の原因になることがあります.
@@ -98,6 +115,7 @@ No registry entries are created by this application.
 
 Sad2Key is created by `C2H4`.  
 Switch controller HID handling was implemented with reference to [BetterJoy](https://github.com/Davidobot/BetterJoy) (MIT License).  
+Switch 2 Pro Controller initialization follows [SDL](https://github.com/libsdl-org/SDL) (`SDL_hidapi_switch2.c`, zlib License) and [switch2_controller_research](https://github.com/ndeadly/switch2_controller_research).  
 `hidapi.dll` is from the [hidapi](https://github.com/libusb/hidapi) project.
 
 ## Disclaimer / 免責事項

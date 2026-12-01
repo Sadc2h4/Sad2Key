@@ -10,7 +10,7 @@
     <Company></Company>
     <AssemblyTitle>Sad2Key</AssemblyTitle>
     <Product>Sad2Key</Product>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <ApplicationIcon>..\exe_icon.ico</ApplicationIcon>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
